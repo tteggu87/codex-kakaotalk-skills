@@ -322,6 +322,11 @@ def click_button_center(button: auto.Control) -> None:
         click_screen_point((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
 
 
+def close_window(hwnd: int) -> None:
+    if win32gui.IsWindow(hwnd):
+        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+
+
 def wait_until_window_closed(hwnd: int, timeout: float) -> bool:
     end_time = time.time() + timeout
     while time.time() < end_time:
@@ -412,7 +417,12 @@ def wait_for_export_complete_popup(preferred_pid: int | None, timeout: float, ex
     return None
 
 
-def dismiss_export_complete_popup(preferred_pid: int | None, timeout: float, exclude_hwnds: tuple[int, ...] = ()) -> bool:
+def dismiss_export_complete_popup(
+    preferred_pid: int | None,
+    timeout: float,
+    exclude_hwnds: tuple[int, ...] = (),
+    guarded_enter_delay: float = 0.0,
+) -> bool:
     popup = wait_for_export_complete_popup(preferred_pid, timeout, exclude_hwnds=exclude_hwnds)
     if popup is None:
         popup = find_inline_export_complete_host(preferred_pid, exclude_hwnds=exclude_hwnds)
@@ -424,6 +434,27 @@ def dismiss_export_complete_popup(preferred_pid: int | None, timeout: float, exc
     button = control.ButtonControl(Name="확인")
     activate_window(popup.hwnd)
     capture_step("export_popup_found")
+    if guarded_enter_delay > 0:
+        logging.info("Waiting %.1f seconds before confirming the export completion popup.", guarded_enter_delay)
+        time.sleep(guarded_enter_delay)
+        capture_step("export_popup_guard_wait_finished")
+        if wait_until_window_closed(popup.hwnd, timeout=0.0):
+            capture_step("export_popup_closed")
+            return True
+        logging.info("Reactivating the export completion popup after the wait.")
+        capture_step("export_popup_reactivation_attempted")
+        activate_window(popup.hwnd)
+        press_key(win32con.VK_RETURN)
+        capture_step("export_popup_enter_attempted")
+        if wait_until_window_closed(popup.hwnd, 4.0):
+            capture_step("export_popup_closed")
+            return True
+        close_window(popup.hwnd)
+        capture_step("export_popup_close_requested")
+        if wait_until_window_closed(popup.hwnd, 2.0):
+            capture_step("export_popup_closed")
+            return True
+
     left, top, right, bottom = popup.rect
     body_click_point = (left + ((right - left) // 2), top + min(int((bottom - top) * 0.45), max(90, (bottom - top) // 2)))
     confirm_guess_point = (left + int((right - left) * 0.72), top + int((bottom - top) * 0.82))
@@ -463,6 +494,11 @@ def dismiss_export_complete_popup(preferred_pid: int | None, timeout: float, exc
     if wait_until_window_closed(popup.hwnd, 4.0):
         capture_step("export_popup_closed")
         return True
+    close_window(popup.hwnd)
+    capture_step("export_popup_close_requested")
+    if wait_until_window_closed(popup.hwnd, 2.0):
+        capture_step("export_popup_closed")
+        return True
     if button.Exists(maxSearchSeconds=0.2):
         click_button_center(button)
     else:
@@ -478,6 +514,10 @@ def dismiss_export_complete_popup(preferred_pid: int | None, timeout: float, exc
     press_key(win32con.VK_RETURN)
     capture_step("export_popup_enter_fallback")
     closed = wait_until_window_closed(popup.hwnd, 4.0)
+    if not closed:
+        close_window(popup.hwnd)
+        capture_step("export_popup_close_requested")
+        closed = wait_until_window_closed(popup.hwnd, 2.0)
     capture_step("export_popup_closed" if closed else "export_popup_close_failed")
     return closed
 
@@ -508,7 +548,12 @@ def complete_save_dialog(dialog: WindowInfo, output_path: Path, timeout: float) 
     while time.time() < end_time:
         if output_path.exists():
             capture_step("export_file_created")
-            if not dismiss_export_complete_popup(dialog.pid, timeout=max(timeout, 12.0), exclude_hwnds=(dialog.hwnd,)):
+            if not dismiss_export_complete_popup(
+                dialog.pid,
+                timeout=max(timeout, 12.0),
+                exclude_hwnds=(dialog.hwnd,),
+                guarded_enter_delay=10.0,
+            ):
                 raise RuntimeError(
                     "The export file was created, but the export completion popup "
                     "was not confirmed and closed."
